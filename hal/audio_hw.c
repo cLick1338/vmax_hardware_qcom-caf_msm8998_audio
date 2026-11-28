@@ -6139,6 +6139,11 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
             audio_extn_dts_notify_playback_state(out->usecase, 0, out->sample_rate,
                                                      popcount(out->channel_mask),
                                                      out->playback_started);
+            // Restart after a flush (seek, skip): the DAC is still muted from out_pause
+            if (out->dop_pause_muted) {
+                out->dop_pause_muted = false;
+                dop_start_mute = out->dop && out == adev->hifi_dac_dop_out;
+            }
         }
         if (dop_start_mute && out->playback_started) {
             pthread_mutex_unlock(&out->lock);
@@ -6480,8 +6485,10 @@ static int out_pause(struct audio_stream_out* stream)
         ALOGD("copl(%p):pause compress driver", out);
         lock_output_stream(out);
         if (out->compr != NULL && out->offload_state == OFFLOAD_STATE_PLAYING) {
-            if (hifi_dac_dop_mute(out, true))
+            if (hifi_dac_dop_mute(out, true)) {
+                out->dop_pause_muted = true;
                 usleep(1000 * property_get_int32("vendor.audio.hifi.dop_mute_ms", DOP_MUTE_RAMP_MS));
+            }
             if (out->card_status != CARD_STATUS_OFFLINE)
                 status = compress_pause(out->compr);
 
@@ -6518,6 +6525,7 @@ static int out_resume(struct audio_stream_out* stream)
             if (!status) {
                 out->offload_state = OFFLOAD_STATE_PLAYING;
             }
+            out->dop_pause_muted = false;
             if (out->dop && out == adev->hifi_dac_dop_out) {
                 usleep(1000 * property_get_int32("vendor.audio.hifi.dop_resume_ms", DOP_RESUME_RAMP_MS));
                 hifi_dac_dop_mute(out, false);
