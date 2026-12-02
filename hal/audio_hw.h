@@ -591,6 +591,12 @@ struct audio_device {
     bool hifi_dac_atten_known;
     /* Stream that owns the Hi-Fi DAC's DoP port: DoP cuts the DAC's other streams off, PCM mixes them */
     struct stream_out *hifi_dac_dop_out;
+    /* Vmax dual speakers: the earpiece joins the speaker, stereo in landscape */
+    bool dual_spk;
+    float dual_spk_offset_db;  /* speaker level that matches the earpiece at its max */
+    float dual_spk_ref_db;     /* loudest active speaker stream, from AudioPolicy */
+    int dual_spk_rotation;
+    bool dual_spk_active;      /* matrix/earpiece gain currently set by us */
     struct stream_out *voice_tx_output;
     struct stream_out *current_call_output;
     bool bluetooth_nrec;
@@ -723,6 +729,7 @@ struct audio_usecase *get_usecase_from_list(const struct audio_device *adev,
                                                    audio_usecase_t uc_id);
 
 bool is_offload_usecase(audio_usecase_t uc_id);
+bool vmax_dual_spk_wanted(struct audio_device *adev, struct stream_out *out);
 
 bool audio_is_true_native_stream_active(struct audio_device *adev);
 
