@@ -1267,9 +1267,6 @@ int disable_audio_route(struct audio_device *adev,
 //legs (stereo split or mono); the earpiece is boosted in the codec up to the
 //headroom of the loudest active speaker stream, so it can never clip.
 #define DUAL_SPK_CTL "Dual Spk Matrix"
-#define DUAL_SPK_EAR_VOL_CTL "RX0 Digital Volume"
-#define DUAL_SPK_EAR_VOL_0DB 84
-#define DUAL_SPK_EAR_MAX_BOOST 40
 #define DUAL_SPK_SPK_BE 45 //MSM_BACKEND_DAI_TERTIARY_MI2S_RX
 #define DUAL_SPK_EAR_BE 2  //MSM_BACKEND_DAI_SLIMBUS_0_RX
 #define Q14 16384
@@ -1295,77 +1292,56 @@ bool vmax_dual_spk_wanted(struct audio_device *adev, struct stream_out *out)
 static void dual_spk_off(struct audio_device *adev)
 {
     struct mixer_ctl *ctl = mixer_get_ctl_by_name(adev->mixer, DUAL_SPK_CTL);
-    struct mixer_ctl *vol = mixer_get_ctl_by_name(adev->mixer, DUAL_SPK_EAR_VOL_CTL);
     long v[7] = {0};
 
     if (!adev->dual_spk_active)
-        return; //never touch the earpiece gain we didn't set (calls, loopback)
+        return;
     adev->dual_spk_active = false;
-    if (vol)
-        mixer_ctl_set_value(vol, 0, DUAL_SPK_EAR_VOL_0DB); //never leave a boost for calls
     if (ctl)
         mixer_ctl_set_array(ctl, v, 7);
 }
 
+//earpiece at unity, never boosted; only the speaker is cut by the offset for balance
 static void dual_spk_apply(struct audio_device *adev)
 {
     struct mixer_ctl *ctl = mixer_get_ctl_by_name(adev->mixer, DUAL_SPK_CTL);
-    struct mixer_ctl *vol = mixer_get_ctl_by_name(adev->mixer, DUAL_SPK_EAR_VOL_CTL);
     int spk_be = platform_get_snd_device_backend_index(SND_DEVICE_OUT_SPEAKER);
     int ear_be = platform_get_snd_device_backend_index(SND_DEVICE_OUT_HANDSET);
-    float off = adev->dual_spk_offset_db, ref = adev->dual_spk_ref_db, boost, frac;
-    bool landscape = adev->dual_spk_rotation == 90 || adev->dual_spk_rotation == 270;
+    float off = adev->dual_spk_offset_db;
+    bool stereo = adev->dual_spk_rotation == 90 || adev->dual_spk_rotation == 270;
     bool ear_left = adev->dual_spk_rotation == 90; //top of the phone to the left
-    bool stereo;
-    long v[7], ew;
-    int boost_i, old;
+    long v[7], sw;
 
     if (adev->snd_dev_ref_cnt[SND_DEVICE_OUT_SPEAKER_AND_HANDSET] <= 0) {
         dual_spk_off(adev);
         return;
     }
-    if (!ctl || !vol) {
-        ALOGE("%s: missing mixer controls", __func__);
+    if (!ctl) {
+        ALOGE("%s: missing mixer control", __func__);
         return;
     }
     if (spk_be < 0)
         spk_be = DUAL_SPK_SPK_BE;
     if (ear_be < 0)
         ear_be = DUAL_SPK_EAR_BE;
-
-    //in sync up to the earpiece's max, then the earpiece stays at max (mono)
-    stereo = landscape && ref <= off;
-    boost = fminf(-off, -ref);
-    if (boost < 0)
-        boost = 0;
-    boost_i = (int)ceilf(boost);
-    if (boost_i > DUAL_SPK_EAR_MAX_BOOST)
-        boost_i = DUAL_SPK_EAR_MAX_BOOST;
-    frac = fmaxf(boost_i - boost, 0); //rest of the boost, as a cut in the matrix
-    ew = lrintf(Q14 * powf(10.0f, -frac / 20.0f));
+    sw = lrintf(Q14 * powf(10.0f, fminf(off, 0.0f) / 20.0f));
 
     v[0] = 1;
     v[1] = spk_be;
     v[2] = ear_be;
     if (stereo) {
-        v[3] = ear_left ? 0 : Q14;
-        v[4] = ear_left ? Q14 : 0;
-        v[5] = ear_left ? ew : 0;
-        v[6] = ear_left ? 0 : ew;
+        v[3] = ear_left ? 0 : sw;
+        v[4] = ear_left ? sw : 0;
+        v[5] = ear_left ? Q14 : 0;
+        v[6] = ear_left ? 0 : Q14;
     } else {
-        v[3] = v[4] = Q14 / 2;
-        v[5] = v[6] = ew / 2;
+        v[3] = v[4] = sw / 2;
+        v[5] = v[6] = Q14 / 2;
     }
-
     adev->dual_spk_active = true;
-    old = mixer_ctl_get_value(vol, 0) - DUAL_SPK_EAR_VOL_0DB;
-    if (boost_i < old)
-        mixer_ctl_set_value(vol, 0, DUAL_SPK_EAR_VOL_0DB + boost_i); //cut first
     mixer_ctl_set_array(ctl, v, 7);
-    if (boost_i >= old)
-        mixer_ctl_set_value(vol, 0, DUAL_SPK_EAR_VOL_0DB + boost_i);
-    ALOGD("%s: ref %.1f off %.1f rot %d -> %s, ear +%d dB (w %ld)", __func__, ref, off,
-          adev->dual_spk_rotation, stereo ? "stereo" : "mono", boost_i, ew);
+    ALOGD("%s: off %.1f rot %d -> %s, spk w %ld", __func__, off, adev->dual_spk_rotation,
+          stereo ? "stereo" : "mono", sw);
 }
 
 static void dual_spk_reroute(struct audio_device *adev)
@@ -1395,10 +1371,6 @@ static void dual_spk_set_parameters(struct audio_device *adev, struct str_parms 
     }
     if (str_parms_get_str(parms, "vmax_dual_spk_offset", value, sizeof(value)) >= 0) {
         adev->dual_spk_offset_db = fminf(fmaxf(atof(value), -60.0f), 0.0f);
-        changed = true;
-    }
-    if (str_parms_get_str(parms, "vmax_spk_ref_db", value, sizeof(value)) >= 0) {
-        adev->dual_spk_ref_db = fminf(atof(value), 0.0f);
         changed = true;
     }
     if (str_parms_get_int(parms, "rotation", &val) >= 0) {
@@ -10378,7 +10350,7 @@ static int adev_open(const hw_module_t *module, const char *name,
         adev->dual_spk = property_get_bool("persist.sys.vmax.dual_spk", false);
         property_get("persist.sys.vmax.dual_spk_offset", off, "-35.5");
         adev->dual_spk_offset_db = fminf(fmaxf(atof(off), -60.0f), 0.0f);
-        adev->dual_spk_ref_db = 0.0f; //until AudioPolicy reports: no boost
+        adev->dual_spk_ref_db = 0.0f; //unused, kept for struct layout
         adev->dual_spk_rotation = 0;
         adev->dual_spk_active = false;
     }
