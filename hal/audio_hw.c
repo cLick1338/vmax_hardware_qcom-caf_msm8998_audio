@@ -1279,10 +1279,11 @@ int disable_audio_route(struct audio_device *adev,
 #define DUAL_SPK_DRC_PROP "vendor.audio.vmax.dspk_drc_db" //D in dB, e.g. 6.5; <0: keep the DRC
 #define DUAL_SPK_DRC_DB -1.0f
 //Earpiece psychoacoustic bass (F24): the earpiece COPP's PBE with its stock config retuned. 0 off,
-//1 mild (+1.5-2.4 dB around 400-450 Hz), 2 strong (+3.5-5 dB there, harmonics 5-7 dB louder).
+//1 mild (+1.5-2.4 dB around 400-450 Hz), 2 strong (default, +3.5-5 dB there, harmonics 5-7 dB louder).
 //Unity main path and limiters, even harmonics only, no real-bass mix; crossover ~300 Hz.
 #define DUAL_SPK_PBE_CTL "Dual Spk Ear PBE"
 #define DUAL_SPK_PBE_PROP "vendor.audio.vmax.dspk_ear_pbe"
+#define DUAL_SPK_PBE_DEFAULT 2
 static const uint32_t dual_spk_pbe_mild[] = {
     0x00000000, 0x00020009, 0x00580002, 0x1ba7064e, 0x2327ff56, 0x1fece666,
     0x0501fef4, 0x008283a1, 0x0104822e, 0x0104822e, 0x10001000, 0x01000100,
@@ -1493,7 +1494,7 @@ static void dual_spk_off(struct audio_device *adev)
 static void dual_spk_set_pbe(struct audio_device *adev)
 {
     struct mixer_ctl *ctl = mixer_get_ctl_by_name(adev->mixer, DUAL_SPK_PBE_CTL);
-    int lvl = property_get_int32(DUAL_SPK_PBE_PROP, 0);
+    int lvl = property_get_int32(DUAL_SPK_PBE_PROP, DUAL_SPK_PBE_DEFAULT);
     const uint32_t *cfg = lvl == 2 ? dual_spk_pbe_strong : dual_spk_pbe_mild;
     uint32_t buf[2 + ARRAY_SIZE(dual_spk_pbe_mild)];
 
