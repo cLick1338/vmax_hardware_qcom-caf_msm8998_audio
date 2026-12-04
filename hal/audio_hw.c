@@ -1268,12 +1268,16 @@ int disable_audio_route(struct audio_device *adev,
 //by dual_spk_cut_db = S - (K + offset) * min(S, K) / K, while AudioPolicy raises the stream gains
 //of split outputs by S = -ref (earpiece at its max). S >= K means cut >= -offset: stereo allowed.
 //AudioPolicy sends a larger cut before it raises gains; a smaller one is held here until the
-//louder audio drained.
+//louder audio drained. Opt-in (F23): while balanced, switch the speaker COPP's MBDRCs off and shrink
+//the cut by their gain there (6.5 dB broadband; they act as a bass-tilt EQ, not a compressor, at
+//these levels). No gain: their makeup is what goes away.
 #define DUAL_SPK_CTL "Dual Spk Matrix"
 #define DUAL_SPK_SPK_BE 45 //MSM_BACKEND_DAI_TERTIARY_MI2S_RX
 #define DUAL_SPK_EAR_BE 2  //MSM_BACKEND_DAI_SLIMBUS_0_RX
 #define Q14 16384
-#define DUAL_SPK_CTL_VALUES 8
+#define DUAL_SPK_CTL_VALUES 9
+#define DUAL_SPK_DRC_PROP "vendor.audio.vmax.dspk_drc_db" //D in dB, e.g. 6.5; <0: keep the DRC
+#define DUAL_SPK_DRC_DB -1.0f
 //The bottom speaker lags the earpiece by ~42-47 ms (STEREO_SPEAKER.md F16). PCM streams are split
 //here, FL = speaker, FR = earpiece delayed, and the kernel gives each leg only its channel.
 //Offload streams keep the DSP mix, undelayed. <0 in the property: no split.
@@ -1441,6 +1445,12 @@ bool vmax_dual_spk_wanted(struct audio_device *adev, struct stream_out *out)
     return true;
 }
 
+static int dual_spk_ctl_values(struct mixer_ctl *ctl)
+{
+    unsigned int n = mixer_ctl_get_num_values(ctl);
+    return n < DUAL_SPK_CTL_VALUES ? (int)n : DUAL_SPK_CTL_VALUES;
+}
+
 static void dual_spk_off(struct audio_device *adev)
 {
     struct mixer_ctl *ctl = mixer_get_ctl_by_name(adev->mixer, DUAL_SPK_CTL);
@@ -1451,8 +1461,7 @@ static void dual_spk_off(struct audio_device *adev)
     adev->dual_spk_active = false;
     __atomic_store_n(&dual_spk_split, 0, __ATOMIC_RELEASE);
     if (ctl)
-        mixer_ctl_set_array(ctl, v, mixer_ctl_get_num_values(ctl) < DUAL_SPK_CTL_VALUES ?
-                            DUAL_SPK_CTL_VALUES - 1 : DUAL_SPK_CTL_VALUES);
+        mixer_ctl_set_array(ctl, v, dual_spk_ctl_values(ctl));
 }
 
 //earpiece at unity, never boosted; only the speaker leg is cut
@@ -1465,9 +1474,11 @@ static void dual_spk_apply(struct audio_device *adev)
     bool landscape = adev->dual_spk_rotation == 90 || adev->dual_spk_rotation == 270;
     bool ear_left = adev->dual_spk_rotation == 90; //top of the phone to the left
     //stereo only while balanced: above that the earpiece is at its max
-    bool stereo = landscape && cut >= -adev->dual_spk_offset_db - 0.05f;
+    bool balanced = cut > 0 && cut >= -adev->dual_spk_offset_db - 0.05f;
+    bool stereo = landscape && balanced;
     long v[DUAL_SPK_CTL_VALUES], sw;
     int delay_ms, n;
+    float drc_db;
 
     if (adev->snd_dev_ref_cnt[SND_DEVICE_OUT_SPEAKER_AND_HANDSET] <= 0) {
         dual_spk_off(adev);
@@ -1481,10 +1492,21 @@ static void dual_spk_apply(struct audio_device *adev)
         spk_be = DUAL_SPK_SPK_BE;
     if (ear_be < 0)
         ear_be = DUAL_SPK_EAR_BE;
+    //old kernels: 7 values (no split), 8 (no DRC switch)
+    n = dual_spk_ctl_values(ctl);
+    if (n < 7)
+        return;
+    drc_db = DUAL_SPK_DRC_DB;
+    {
+        char val[PROPERTY_VALUE_MAX];
+        if (property_get(DUAL_SPK_DRC_PROP, val, NULL) > 0)
+            drc_db = strtof(val, NULL);
+    }
+    if (!balanced || n < DUAL_SPK_CTL_VALUES || drc_db < 0)
+        drc_db = -1.0f;
+    else
+        cut = cut > drc_db ? cut - drc_db : 0.0f;
     sw = lrintf(Q14 * powf(10.0f, -cut / 20.0f));
-    //old kernel: 7 values, no split
-    n = mixer_ctl_get_num_values(ctl) < DUAL_SPK_CTL_VALUES ? DUAL_SPK_CTL_VALUES - 1 :
-            DUAL_SPK_CTL_VALUES;
     delay_ms = property_get_int32(DUAL_SPK_DELAY_PROP, DUAL_SPK_DELAY_MS);
     if (delay_ms > 200)
         delay_ms = 200;
@@ -1501,7 +1523,8 @@ static void dual_spk_apply(struct audio_device *adev)
         v[3] = v[4] = sw / 2;
         v[5] = v[6] = Q14 / 2;
     }
-    v[7] = n == DUAL_SPK_CTL_VALUES && delay_ms >= 0;
+    v[7] = n >= 8 && delay_ms >= 0;
+    v[8] = drc_db >= 0;
     __atomic_store_n(&dual_spk_layout, !stereo ? DSPK_MONO : ear_left ? DSPK_EAR_LEFT :
                      DSPK_EAR_RIGHT, __ATOMIC_RELAXED);
     __atomic_store_n(&dual_spk_delay_ms, delay_ms < 0 ? 0 : delay_ms, __ATOMIC_RELAXED);
@@ -1512,9 +1535,9 @@ static void dual_spk_apply(struct audio_device *adev)
     mixer_ctl_set_array(ctl, v, n);
     if (v[7])
         __atomic_store_n(&dual_spk_split, 1, __ATOMIC_RELEASE);
-    ALOGD("%s: cut %.1f off %.1f rot %d -> %s, spk w %ld, ear delay %d ms", __func__, cut,
-          adev->dual_spk_offset_db, adev->dual_spk_rotation, stereo ? "stereo" : "mono", sw,
-          v[7] ? delay_ms : -1);
+    ALOGD("%s: cut %.1f off %.1f rot %d -> %s, spk w %ld, ear delay %d ms, spk drc %s",
+          __func__, adev->dual_spk_cut_db, adev->dual_spk_offset_db, adev->dual_spk_rotation,
+          stereo ? "stereo" : "mono", sw, v[7] ? delay_ms : -1, v[8] ? "off" : "on");
 }
 
 static void dual_spk_reroute(struct audio_device *adev)
