@@ -1278,6 +1278,32 @@ int disable_audio_route(struct audio_device *adev,
 #define DUAL_SPK_CTL_VALUES 9
 #define DUAL_SPK_DRC_PROP "vendor.audio.vmax.dspk_drc_db" //D in dB, e.g. 6.5; <0: keep the DRC
 #define DUAL_SPK_DRC_DB -1.0f
+//Earpiece psychoacoustic bass (F24): the earpiece COPP's PBE with its stock config retuned. 0 off,
+//1 mild (+1.5-2.4 dB around 400-450 Hz), 2 strong (+3.5-5 dB there, harmonics 5-7 dB louder).
+//Unity main path and limiters, even harmonics only, no real-bass mix; crossover ~300 Hz.
+#define DUAL_SPK_PBE_CTL "Dual Spk Ear PBE"
+#define DUAL_SPK_PBE_PROP "vendor.audio.vmax.dspk_ear_pbe"
+static const uint32_t dual_spk_pbe_mild[] = {
+    0x00000000, 0x00020009, 0x00580002, 0x1ba7064e, 0x2327ff56, 0x1fece666,
+    0x0501fef4, 0x008283a1, 0x0104822e, 0x0104822e, 0x10001000, 0x01000100,
+    0x73337eb8, 0x000000a3, 0x00065694, 0x000cad29, 0x00065694, 0x839c0cdf,
+    0x3c7d4d77, 0x3e385026, 0x838f5fb4, 0x3e385026, 0x839c0cdf, 0x3c7d4d77,
+    0x0170f928, 0x00000000, 0xfe8f06d8, 0x81aff8ee, 0x3e786e57, 0x016daab6,
+    0x00000000, 0xfe92554a, 0x82f53bda, 0x3d79cc49, 0x3e84e57d, 0x85dfd7cd,
+    0x3bbbc68a, 0x86104eca, 0x3a712304, 0x107537e6, 0xe0a5cff2, 0x0f066c9e,
+    0x82fd4e30, 0x3d24264c,
+};
+static const uint32_t dual_spk_pbe_strong[] = {
+    0x00000000, 0x00020009, 0x00580002, 0x1ba7064e, 0x2327ff56, 0x1000e666,
+    0x0501fef4, 0x008283a1, 0x0104822e, 0x0104822e, 0x10001000, 0x010003f8,
+    0x73337eb8, 0x000000a3, 0x00065694, 0x000cad29, 0x00065694, 0x839c0cdf,
+    0x3c7d4d77, 0x3e385026, 0x838f5fb4, 0x3e385026, 0x839c0cdf, 0x3c7d4d77,
+    0x0170f928, 0x00000000, 0xfe8f06d8, 0x81aff8ee, 0x3e786e57, 0x016daab6,
+    0x00000000, 0xfe92554a, 0x82f53bda, 0x3d79cc49, 0x3e84e57d, 0x85dfd7cd,
+    0x3bbbc68a, 0x86104eca, 0x3a712304, 0x107537e6, 0xe0a5cff2, 0x0f066c9e,
+    0x82fd4e30, 0x3d24264c,
+};
+static int dual_spk_pbe_sent = -1;
 //The bottom speaker lags the earpiece by ~42-47 ms (STEREO_SPEAKER.md F16). PCM streams are split
 //here, FL = speaker, FR = earpiece delayed, and the kernel gives each leg only its channel.
 //Offload streams keep the DSP mix, undelayed. <0 in the property: no split.
@@ -1464,6 +1490,25 @@ static void dual_spk_off(struct audio_device *adev)
         mixer_ctl_set_array(ctl, v, dual_spk_ctl_values(ctl));
 }
 
+static void dual_spk_set_pbe(struct audio_device *adev)
+{
+    struct mixer_ctl *ctl = mixer_get_ctl_by_name(adev->mixer, DUAL_SPK_PBE_CTL);
+    int lvl = property_get_int32(DUAL_SPK_PBE_PROP, 0);
+    const uint32_t *cfg = lvl == 2 ? dual_spk_pbe_strong : dual_spk_pbe_mild;
+    uint32_t buf[2 + ARRAY_SIZE(dual_spk_pbe_mild)];
+
+    if (lvl < 0 || lvl > 2)
+        lvl = 0;
+    if (!ctl || lvl == dual_spk_pbe_sent)
+        return;
+    buf[0] = lvl > 0;
+    buf[1] = sizeof(dual_spk_pbe_mild);
+    memcpy(buf + 2, cfg, sizeof(dual_spk_pbe_mild));
+    if (mixer_ctl_set_array(ctl, buf, sizeof(buf)) == 0)
+        dual_spk_pbe_sent = lvl;
+    ALOGD("%s: earpiece PBE %d", __func__, lvl);
+}
+
 //earpiece at unity, never boosted; only the speaker leg is cut
 static void dual_spk_apply(struct audio_device *adev)
 {
@@ -1533,6 +1578,7 @@ static void dual_spk_apply(struct audio_device *adev)
         __atomic_store_n(&dual_spk_split, 0, __ATOMIC_RELEASE);
     adev->dual_spk_active = true;
     mixer_ctl_set_array(ctl, v, n);
+    dual_spk_set_pbe(adev);
     if (v[7])
         __atomic_store_n(&dual_spk_split, 1, __ATOMIC_RELEASE);
     ALOGD("%s: cut %.1f off %.1f rot %d -> %s, spk w %ld, ear delay %d ms, spk drc %s",
