@@ -1264,10 +1264,11 @@ int disable_audio_route(struct audio_device *adev,
 }
 
 //Vmax: dual speakers. The kernel "Dual Spk Matrix" shapes every stream on both legs (stereo
-//split or mono). Nothing is boosted: the earpiece plays at unity and the speaker leg is cut by
-//dual_spk_cut_db, while AudioPolicy raises the stream gains of split outputs by the same amount
-//(never above 0 dB), so the bottom speaker keeps its level and its full range. AudioPolicy sends
-//a larger cut before it raises gains; a smaller one is held here until the louder audio drained.
+//split or mono). Nothing is boosted: the earpiece plays at unity and only the speaker leg is cut,
+//by dual_spk_cut_db = S * -offset / K, while AudioPolicy raises the stream gains of split outputs
+//by S = min(K, -ref) (never above 0 dB). Balanced (S = K) means cut = -offset: stereo allowed.
+//AudioPolicy sends a larger cut before it raises gains; a smaller one is held here until the
+//louder audio drained.
 #define DUAL_SPK_CTL "Dual Spk Matrix"
 #define DUAL_SPK_SPK_BE 45 //MSM_BACKEND_DAI_TERTIARY_MI2S_RX
 #define DUAL_SPK_EAR_BE 2  //MSM_BACKEND_DAI_SLIMBUS_0_RX
