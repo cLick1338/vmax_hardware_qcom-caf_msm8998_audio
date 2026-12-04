@@ -10697,7 +10697,7 @@ static int adev_open(const hw_module_t *module, const char *name,
     adev->mode = AUDIO_MODE_NORMAL;
     //Vmax: dual speakers state comes from AudioPolicy (vmax_dspk_*)
     adev->dual_spk = false;
-    adev->dual_spk_offset_db = -35.5f;
+    adev->dual_spk_offset_db = -38.0f;
     adev->dual_spk_cut_db = 0.0f;
     adev->dual_spk_rotation = 0;
     adev->dual_spk_active = false;
