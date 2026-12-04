@@ -593,8 +593,8 @@ struct audio_device {
     struct stream_out *hifi_dac_dop_out;
     /* Vmax dual speakers: the earpiece joins the speaker, stereo in landscape */
     bool dual_spk;
-    float dual_spk_offset_db;  /* speaker level that matches the earpiece at its max */
-    float dual_spk_ref_db;     /* loudest active speaker stream, from AudioPolicy */
+    float dual_spk_offset_db;  /* speaker level vs the earpiece when balanced */
+    float dual_spk_cut_db;     /* speaker leg cut = AudioPolicy's gain raise (>= while held) */
     int dual_spk_rotation;
     bool dual_spk_active;      /* matrix/earpiece gain currently set by us */
     struct stream_out *voice_tx_output;

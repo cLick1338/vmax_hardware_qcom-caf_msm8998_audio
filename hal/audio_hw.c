@@ -1263,21 +1263,25 @@ int disable_audio_route(struct audio_device *adev,
     return 0;
 }
 
-//Vmax: dual speakers. The kernel "Dual Spk Matrix" shapes every stream on both
-//legs (stereo split or mono); the earpiece is boosted in the codec up to the
-//headroom of the loudest active speaker stream, so it can never clip.
+//Vmax: dual speakers. The kernel "Dual Spk Matrix" shapes every stream on both legs (stereo
+//split or mono). Nothing is boosted: the earpiece plays at unity and the speaker leg is cut by
+//dual_spk_cut_db, while AudioPolicy raises the stream gains of split outputs by the same amount
+//(never above 0 dB), so the bottom speaker keeps its level and its full range. AudioPolicy sends
+//a larger cut before it raises gains; a smaller one is held here until the louder audio drained.
 #define DUAL_SPK_CTL "Dual Spk Matrix"
 #define DUAL_SPK_SPK_BE 45 //MSM_BACKEND_DAI_TERTIARY_MI2S_RX
 #define DUAL_SPK_EAR_BE 2  //MSM_BACKEND_DAI_SLIMBUS_0_RX
 #define Q14 16384
 
-bool vmax_dual_spk_wanted(struct audio_device *adev, struct stream_out *out)
+static pthread_cond_t dual_spk_cond;
+static pthread_t dual_spk_thread;
+static bool dual_spk_thread_started, dual_spk_exit;
+static float dual_spk_pending_cut = -1.0f; //held smaller cut, <0: none
+static struct timespec dual_spk_due;
+
+//usecases the split serves; AudioPolicy raises gains only on these (vmax_dspk_capable)
+static bool dual_spk_capable(struct stream_out *out)
 {
-    if (!adev->dual_spk || out == NULL || out->devices != AUDIO_DEVICE_OUT_SPEAKER)
-        return false;
-    if (adev->mode == AUDIO_MODE_IN_CALL || adev->mode == AUDIO_MODE_IN_COMMUNICATION ||
-            voice_is_in_call(adev) || voice_extn_compress_voip_is_active(adev))
-        return false;
     switch (out->usecase) {
     case USECASE_AUDIO_PLAYBACK_DEEP_BUFFER:
     case USECASE_AUDIO_PLAYBACK_LOW_LATENCY:
@@ -1287,6 +1291,19 @@ bool vmax_dual_spk_wanted(struct audio_device *adev, struct stream_out *out)
     default:
         return is_offload_usecase(out->usecase);
     }
+}
+
+bool vmax_dual_spk_wanted(struct audio_device *adev, struct stream_out *out)
+{
+    if (out == NULL || out->devices != AUDIO_DEVICE_OUT_SPEAKER || !dual_spk_capable(out))
+        return false;
+    if (adev->dual_spk_cut_db > 0)
+        return true; //its gains may still be raised: never play it uncut
+    if (!adev->dual_spk || adev->mode == AUDIO_MODE_IN_CALL ||
+            adev->mode == AUDIO_MODE_IN_COMMUNICATION || voice_is_in_call(adev) ||
+            voice_extn_compress_voip_is_active(adev))
+        return false;
+    return true;
 }
 
 static void dual_spk_off(struct audio_device *adev)
@@ -1301,15 +1318,17 @@ static void dual_spk_off(struct audio_device *adev)
         mixer_ctl_set_array(ctl, v, 7);
 }
 
-//earpiece at unity, never boosted; only the speaker is cut by the offset for balance
+//earpiece at unity, never boosted; only the speaker leg is cut
 static void dual_spk_apply(struct audio_device *adev)
 {
     struct mixer_ctl *ctl = mixer_get_ctl_by_name(adev->mixer, DUAL_SPK_CTL);
     int spk_be = platform_get_snd_device_backend_index(SND_DEVICE_OUT_SPEAKER);
     int ear_be = platform_get_snd_device_backend_index(SND_DEVICE_OUT_HANDSET);
-    float off = adev->dual_spk_offset_db;
-    bool stereo = adev->dual_spk_rotation == 90 || adev->dual_spk_rotation == 270;
+    float cut = adev->dual_spk_cut_db;
+    bool landscape = adev->dual_spk_rotation == 90 || adev->dual_spk_rotation == 270;
     bool ear_left = adev->dual_spk_rotation == 90; //top of the phone to the left
+    //stereo only while balanced: above that the earpiece is at its max
+    bool stereo = landscape && cut >= -adev->dual_spk_offset_db - 0.05f;
     long v[7], sw;
 
     if (adev->snd_dev_ref_cnt[SND_DEVICE_OUT_SPEAKER_AND_HANDSET] <= 0) {
@@ -1324,7 +1343,7 @@ static void dual_spk_apply(struct audio_device *adev)
         spk_be = DUAL_SPK_SPK_BE;
     if (ear_be < 0)
         ear_be = DUAL_SPK_EAR_BE;
-    sw = lrintf(Q14 * powf(10.0f, fminf(off, 0.0f) / 20.0f));
+    sw = lrintf(Q14 * powf(10.0f, -cut / 20.0f));
 
     v[0] = 1;
     v[1] = spk_be;
@@ -1340,8 +1359,8 @@ static void dual_spk_apply(struct audio_device *adev)
     }
     adev->dual_spk_active = true;
     mixer_ctl_set_array(ctl, v, 7);
-    ALOGD("%s: off %.1f rot %d -> %s, spk w %ld", __func__, off, adev->dual_spk_rotation,
-          stereo ? "stereo" : "mono", sw);
+    ALOGD("%s: cut %.1f off %.1f rot %d -> %s, spk w %ld", __func__, cut,
+          adev->dual_spk_offset_db, adev->dual_spk_rotation, stereo ? "stereo" : "mono", sw);
 }
 
 static void dual_spk_reroute(struct audio_device *adev)
@@ -1359,18 +1378,106 @@ static void dual_spk_reroute(struct audio_device *adev)
     }
 }
 
+static bool dual_spk_before(const struct timespec *a, const struct timespec *b)
+{
+    return a->tv_sec < b->tv_sec || (a->tv_sec == b->tv_sec && a->tv_nsec < b->tv_nsec);
+}
+
+//applies held cuts when due; runs under adev->lock like adev_set_parameters
+static void *dual_spk_thread_loop(void *context)
+{
+    struct audio_device *adev = (struct audio_device *)context;
+    struct timespec now;
+
+    pthread_mutex_lock(&adev->lock);
+    while (!dual_spk_exit) {
+        if (dual_spk_pending_cut < 0) {
+            pthread_cond_wait(&dual_spk_cond, &adev->lock);
+            continue;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (dual_spk_before(&now, &dual_spk_due)) {
+            pthread_cond_timedwait(&dual_spk_cond, &adev->lock, &dual_spk_due);
+            continue;
+        }
+        adev->dual_spk_cut_db = dual_spk_pending_cut;
+        dual_spk_pending_cut = -1.0f;
+        dual_spk_reroute(adev);
+        dual_spk_apply(adev);
+    }
+    pthread_mutex_unlock(&adev->lock);
+    return NULL;
+}
+
+//called with adev->lock held
+static void dual_spk_hold_cut(struct audio_device *adev, float cut, int hold_ms)
+{
+    pthread_condattr_t attr;
+
+    if (!dual_spk_thread_started) {
+        pthread_condattr_init(&attr);
+        pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+        pthread_cond_init(&dual_spk_cond, &attr);
+        pthread_condattr_destroy(&attr);
+        dual_spk_exit = false;
+        if (pthread_create(&dual_spk_thread, NULL, dual_spk_thread_loop, adev)) {
+            ALOGE("%s: no timer thread, keeping cut %.1f", __func__, adev->dual_spk_cut_db);
+            pthread_cond_destroy(&dual_spk_cond);
+            return; //safe side: the larger cut stays
+        }
+        dual_spk_thread_started = true;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &dual_spk_due);
+    dual_spk_due.tv_sec += hold_ms / 1000;
+    dual_spk_due.tv_nsec += (hold_ms % 1000) * 1000000L;
+    if (dual_spk_due.tv_nsec >= 1000000000L) {
+        dual_spk_due.tv_sec++;
+        dual_spk_due.tv_nsec -= 1000000000L;
+    }
+    dual_spk_pending_cut = cut;
+    pthread_cond_signal(&dual_spk_cond);
+}
+
+static void dual_spk_stop_thread(struct audio_device *adev)
+{
+    if (!dual_spk_thread_started)
+        return;
+    pthread_mutex_lock(&adev->lock);
+    dual_spk_exit = true;
+    pthread_cond_signal(&dual_spk_cond);
+    pthread_mutex_unlock(&adev->lock);
+    pthread_join(dual_spk_thread, NULL);
+    pthread_cond_destroy(&dual_spk_cond);
+    dual_spk_thread_started = false;
+    dual_spk_pending_cut = -1.0f;
+}
+
+//from AudioPolicy (vmax_dspk_*) and AudioService (rotation)
 static void dual_spk_set_parameters(struct audio_device *adev, struct str_parms *parms)
 {
     char value[32];
-    bool was = adev->dual_spk, changed = false;
-    int val;
+    bool changed = false;
+    int val, hold_ms = 0;
+    float cut;
 
-    if (str_parms_get_str(parms, "vmax_dual_spk", value, sizeof(value)) >= 0) {
-        adev->dual_spk = atoi(value) != 0;
+    if (str_parms_get_int(parms, "vmax_dspk_on", &val) >= 0) {
+        adev->dual_spk = val != 0;
         changed = true;
     }
-    if (str_parms_get_str(parms, "vmax_dual_spk_offset", value, sizeof(value)) >= 0) {
+    if (str_parms_get_str(parms, "vmax_dspk_offset", value, sizeof(value)) >= 0) {
         adev->dual_spk_offset_db = fminf(fmaxf(atof(value), -60.0f), 0.0f);
+        changed = true;
+    }
+    if (str_parms_get_int(parms, "vmax_dspk_hold", &val) >= 0)
+        hold_ms = val < 0 ? 0 : val > 5000 ? 5000 : val;
+    if (str_parms_get_str(parms, "vmax_dspk_cut", value, sizeof(value)) >= 0) {
+        cut = fminf(fmaxf(atof(value), 0.0f), 60.0f);
+        if (cut >= adev->dual_spk_cut_db) {
+            adev->dual_spk_cut_db = cut;
+            dual_spk_pending_cut = -1.0f; //gains are about to rise to this
+        } else {
+            dual_spk_hold_cut(adev, cut, hold_ms);
+        }
         changed = true;
     }
     if (str_parms_get_int(parms, "rotation", &val) >= 0) {
@@ -1379,8 +1486,7 @@ static void dual_spk_set_parameters(struct audio_device *adev, struct str_parms 
     }
     if (!changed)
         return;
-    if (was != adev->dual_spk)
-        dual_spk_reroute(adev);
+    dual_spk_reroute(adev);
     dual_spk_apply(adev);
 }
 
@@ -1735,6 +1841,14 @@ static snd_device_t derive_playback_snd_device(void * platform,
                                                snd_device_t new_snd_device)
 {
     snd_device_t d = derive_playback_snd_device_l(platform, uc, new_uc, new_snd_device);
+
+    //Vmax: dual and plain speaker usecases share TERT_MI2S_RX; each keeps its own route, so a
+    //dual stream with raised gains never ends up on the speaker alone
+    if ((uc->out_snd_device == SND_DEVICE_OUT_SPEAKER_AND_HANDSET &&
+            d == SND_DEVICE_OUT_SPEAKER) ||
+            (uc->out_snd_device == SND_DEVICE_OUT_SPEAKER &&
+            d == SND_DEVICE_OUT_SPEAKER_AND_HANDSET))
+        return uc->out_snd_device;
 
     return uc->type == PCM_PLAYBACK ? hifi_dac_dop_snd_device(adev, uc->stream.out, d, false) : d;
 }
@@ -5193,6 +5307,13 @@ static char* out_get_parameters(const struct audio_stream *stream, const char *k
             i++;
         }
         str_parms_add_str(reply, AUDIO_PARAMETER_STREAM_SUP_SAMPLING_RATES, value);
+        if (str)
+            free(str);
+        str = str_parms_to_str(reply);
+    }
+
+    if (str_parms_has_key(query, "vmax_dspk_capable")) { //Vmax
+        str_parms_add_int(reply, "vmax_dspk_capable", dual_spk_capable(out));
         if (str)
             free(str);
         str = str_parms_to_str(reply);
@@ -10083,6 +10204,7 @@ static int adev_close(hw_device_t *device)
     pthread_mutex_lock(&adev_init_lock);
 
     if ((--audio_device_ref_count) == 0) {
+        dual_spk_stop_thread(adev); //Vmax
          if (audio_extn_spkr_prot_is_enabled())
              audio_extn_spkr_prot_deinit();
         if (amplifier_close() != 0)
@@ -10344,16 +10466,12 @@ static int adev_open(const hw_module_t *module, const char *name,
 
     /* Set the default route before the PCM stream is opened */
     adev->mode = AUDIO_MODE_NORMAL;
-    //Vmax: Settings mirrors the dual speakers state here; restarts keep it
-    {
-        char off[PROPERTY_VALUE_MAX];
-        adev->dual_spk = property_get_bool("persist.sys.vmax.dual_spk", false);
-        property_get("persist.sys.vmax.dual_spk_offset", off, "-35.5");
-        adev->dual_spk_offset_db = fminf(fmaxf(atof(off), -60.0f), 0.0f);
-        adev->dual_spk_ref_db = 0.0f; //unused, kept for struct layout
-        adev->dual_spk_rotation = 0;
-        adev->dual_spk_active = false;
-    }
+    //Vmax: dual speakers state comes from AudioPolicy (vmax_dspk_*)
+    adev->dual_spk = false;
+    adev->dual_spk_offset_db = -35.5f;
+    adev->dual_spk_cut_db = 0.0f;
+    adev->dual_spk_rotation = 0;
+    adev->dual_spk_active = false;
     adev->primary_output = NULL;
     adev->out_device = AUDIO_DEVICE_NONE;
     adev->bluetooth_nrec = true;
