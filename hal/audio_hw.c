@@ -1272,6 +1272,29 @@ int disable_audio_route(struct audio_device *adev,
 #define DUAL_SPK_SPK_BE 45 //MSM_BACKEND_DAI_TERTIARY_MI2S_RX
 #define DUAL_SPK_EAR_BE 2  //MSM_BACKEND_DAI_SLIMBUS_0_RX
 #define Q14 16384
+#define DUAL_SPK_CTL_VALUES 8
+//The bottom speaker lags the earpiece by ~42-47 ms (STEREO_SPEAKER.md F16). PCM streams are split
+//here, FL = speaker, FR = earpiece delayed, and the kernel gives each leg only its channel.
+//Offload streams keep the DSP mix, undelayed. <0 in the property: no split.
+#define DUAL_SPK_DELAY_PROP "vendor.audio.vmax.dspk_delay_ms"
+#define DUAL_SPK_DELAY_MS 44
+#define DUAL_SPK_MAX_DELAY 9600 //200 ms at 48 kHz
+#define DUAL_SPK_STREAMS 4
+enum { DSPK_MONO, DSPK_EAR_LEFT, DSPK_EAR_RIGHT };
+
+struct dual_spk_line {
+    struct stream_out *out;
+    bool dual;   //on the dual route (adev->lock)
+    bool active; //delay line primed (out->lock)
+    int delay_ms;
+    size_t len, pos;
+    int16_t ring[DUAL_SPK_MAX_DELAY];
+};
+static struct dual_spk_line dual_spk_lines[DUAL_SPK_STREAMS];
+static pthread_mutex_t dual_spk_lines_lock = PTHREAD_MUTEX_INITIALIZER;
+static int dual_spk_split; //split sent to the kernel
+static int dual_spk_delay_ms = DUAL_SPK_DELAY_MS;
+static int dual_spk_layout = DSPK_MONO;
 
 static pthread_cond_t dual_spk_cond;
 static pthread_t dual_spk_thread;
@@ -1286,10 +1309,121 @@ static bool dual_spk_capable(struct stream_out *out)
     case USECASE_AUDIO_PLAYBACK_DEEP_BUFFER:
     case USECASE_AUDIO_PLAYBACK_LOW_LATENCY:
     case USECASE_AUDIO_PLAYBACK_ULL:
-    case USECASE_AUDIO_PLAYBACK_MMAP:
-        return true;
+        //split and delayed in out_write (mmap data never passes the HAL)
+        return out->format == AUDIO_FORMAT_PCM_16_BIT &&
+                audio_channel_count_from_out_mask(out->channel_mask) == 2;
     default:
         return is_offload_usecase(out->usecase);
+    }
+}
+
+static bool dual_spk_is_split_usecase(audio_usecase_t uc)
+{
+    return uc == USECASE_AUDIO_PLAYBACK_DEEP_BUFFER || uc == USECASE_AUDIO_PLAYBACK_LOW_LATENCY ||
+            uc == USECASE_AUDIO_PLAYBACK_ULL;
+}
+
+static struct dual_spk_line *dual_spk_line_get(struct stream_out *out, bool create)
+{
+    struct dual_spk_line *l = NULL;
+    int i;
+
+    pthread_mutex_lock(&dual_spk_lines_lock);
+    for (i = 0; i < DUAL_SPK_STREAMS && !l; i++)
+        if (dual_spk_lines[i].out == out)
+            l = &dual_spk_lines[i];
+    for (i = 0; i < DUAL_SPK_STREAMS && !l && create; i++)
+        if (dual_spk_lines[i].out == NULL) {
+            l = &dual_spk_lines[i];
+            l->out = out;
+            l->dual = l->active = false;
+        }
+    pthread_mutex_unlock(&dual_spk_lines_lock);
+    if (!l && create)
+        ALOGE("%s: no free delay line", __func__);
+    return l;
+}
+
+//adev->lock held: whether out_write splits this stream
+static void dual_spk_track(struct audio_usecase *uc)
+{
+    struct dual_spk_line *l;
+    bool dual;
+
+    if (uc->type != PCM_PLAYBACK || uc->stream.out == NULL ||
+            !dual_spk_is_split_usecase(uc->id))
+        return;
+    dual = uc->out_snd_device == SND_DEVICE_OUT_SPEAKER_AND_HANDSET;
+    l = dual_spk_line_get(uc->stream.out, dual);
+    if (l)
+        __atomic_store_n(&l->dual, dual, __ATOMIC_RELEASE);
+}
+
+static void dual_spk_untrack(struct stream_out *out)
+{
+    struct dual_spk_line *l = dual_spk_line_get(out, false);
+
+    if (l)
+        __atomic_store_n(&l->dual, false, __ATOMIC_RELEASE);
+}
+
+static void dual_spk_line_put(struct stream_out *out)
+{
+    struct dual_spk_line *l = dual_spk_line_get(out, false);
+
+    if (l) {
+        pthread_mutex_lock(&dual_spk_lines_lock);
+        l->out = NULL;
+        pthread_mutex_unlock(&dual_spk_lines_lock);
+    }
+}
+
+//out->lock held: speaker on FL, earpiece delayed on FR
+static void dual_spk_process(struct stream_out *out, void *buffer, size_t frames)
+{
+    struct dual_spk_line *l;
+    int16_t *s = buffer;
+    int16_t spk, ear;
+    int layout, delay_ms;
+    size_t i;
+
+    if (!dual_spk_is_split_usecase(out->usecase) ||
+            !(l = dual_spk_line_get(out, false)))
+        return;
+    if (!__atomic_load_n(&l->dual, __ATOMIC_ACQUIRE) ||
+            !__atomic_load_n(&dual_spk_split, __ATOMIC_ACQUIRE) ||
+            out->format != AUDIO_FORMAT_PCM_16_BIT ||
+            audio_channel_count_from_out_mask(out->channel_mask) != 2) {
+        l->active = false;
+        return;
+    }
+    delay_ms = __atomic_load_n(&dual_spk_delay_ms, __ATOMIC_RELAXED);
+    if (!l->active || l->delay_ms != delay_ms) {
+        l->delay_ms = delay_ms;
+        l->len = (size_t)delay_ms * out->sample_rate / 1000;
+        if (l->len > DUAL_SPK_MAX_DELAY)
+            l->len = DUAL_SPK_MAX_DELAY;
+        l->pos = 0;
+        memset(l->ring, 0, sizeof(l->ring));
+        l->active = true;
+    }
+    layout = __atomic_load_n(&dual_spk_layout, __ATOMIC_RELAXED);
+    for (i = 0; i < frames; i++, s += 2) {
+        if (layout == DSPK_MONO) {
+            spk = ear = (int16_t)(((int32_t)s[0] + s[1]) >> 1);
+        } else {
+            spk = s[layout == DSPK_EAR_LEFT ? 1 : 0];
+            ear = s[layout == DSPK_EAR_LEFT ? 0 : 1];
+        }
+        if (l->len) {
+            int16_t e = l->ring[l->pos];
+            l->ring[l->pos] = ear;
+            ear = e;
+            if (++l->pos == l->len)
+                l->pos = 0;
+        }
+        s[0] = spk;
+        s[1] = ear;
     }
 }
 
@@ -1309,13 +1443,15 @@ bool vmax_dual_spk_wanted(struct audio_device *adev, struct stream_out *out)
 static void dual_spk_off(struct audio_device *adev)
 {
     struct mixer_ctl *ctl = mixer_get_ctl_by_name(adev->mixer, DUAL_SPK_CTL);
-    long v[7] = {0};
+    long v[DUAL_SPK_CTL_VALUES] = {0};
 
     if (!adev->dual_spk_active)
         return;
     adev->dual_spk_active = false;
+    __atomic_store_n(&dual_spk_split, 0, __ATOMIC_RELEASE);
     if (ctl)
-        mixer_ctl_set_array(ctl, v, 7);
+        mixer_ctl_set_array(ctl, v, mixer_ctl_get_num_values(ctl) < DUAL_SPK_CTL_VALUES ?
+                            DUAL_SPK_CTL_VALUES - 1 : DUAL_SPK_CTL_VALUES);
 }
 
 //earpiece at unity, never boosted; only the speaker leg is cut
@@ -1329,7 +1465,8 @@ static void dual_spk_apply(struct audio_device *adev)
     bool ear_left = adev->dual_spk_rotation == 90; //top of the phone to the left
     //stereo only while balanced: above that the earpiece is at its max
     bool stereo = landscape && cut >= -adev->dual_spk_offset_db - 0.05f;
-    long v[7], sw;
+    long v[DUAL_SPK_CTL_VALUES], sw;
+    int delay_ms, n;
 
     if (adev->snd_dev_ref_cnt[SND_DEVICE_OUT_SPEAKER_AND_HANDSET] <= 0) {
         dual_spk_off(adev);
@@ -1344,6 +1481,12 @@ static void dual_spk_apply(struct audio_device *adev)
     if (ear_be < 0)
         ear_be = DUAL_SPK_EAR_BE;
     sw = lrintf(Q14 * powf(10.0f, -cut / 20.0f));
+    //old kernel: 7 values, no split
+    n = mixer_ctl_get_num_values(ctl) < DUAL_SPK_CTL_VALUES ? DUAL_SPK_CTL_VALUES - 1 :
+            DUAL_SPK_CTL_VALUES;
+    delay_ms = property_get_int32(DUAL_SPK_DELAY_PROP, DUAL_SPK_DELAY_MS);
+    if (delay_ms > 200)
+        delay_ms = 200;
 
     v[0] = 1;
     v[1] = spk_be;
@@ -1357,10 +1500,20 @@ static void dual_spk_apply(struct audio_device *adev)
         v[3] = v[4] = sw / 2;
         v[5] = v[6] = Q14 / 2;
     }
+    v[7] = n == DUAL_SPK_CTL_VALUES && delay_ms >= 0;
+    __atomic_store_n(&dual_spk_layout, !stereo ? DSPK_MONO : ear_left ? DSPK_EAR_LEFT :
+                     DSPK_EAR_RIGHT, __ATOMIC_RELAXED);
+    __atomic_store_n(&dual_spk_delay_ms, delay_ms < 0 ? 0 : delay_ms, __ATOMIC_RELAXED);
+    //stop splitting before the kernel mixes again, start after it selects
+    if (!v[7])
+        __atomic_store_n(&dual_spk_split, 0, __ATOMIC_RELEASE);
     adev->dual_spk_active = true;
-    mixer_ctl_set_array(ctl, v, 7);
-    ALOGD("%s: cut %.1f off %.1f rot %d -> %s, spk w %ld", __func__, cut,
-          adev->dual_spk_offset_db, adev->dual_spk_rotation, stereo ? "stereo" : "mono", sw);
+    mixer_ctl_set_array(ctl, v, n);
+    if (v[7])
+        __atomic_store_n(&dual_spk_split, 1, __ATOMIC_RELEASE);
+    ALOGD("%s: cut %.1f off %.1f rot %d -> %s, spk w %ld, ear delay %d ms", __func__, cut,
+          adev->dual_spk_offset_db, adev->dual_spk_rotation, stereo ? "stereo" : "mono", sw,
+          v[7] ? delay_ms : -1);
 }
 
 static void dual_spk_reroute(struct audio_device *adev)
@@ -1998,6 +2151,7 @@ static void check_usecases_codec_backend(struct audio_device *adev,
             /* Update the out_snd_device only before enabling the audio route */
             if (switch_device[usecase->id]) {
                 usecase->out_snd_device = derive_snd_device[usecase->id];
+                dual_spk_track(usecase); //Vmax
                 if (usecase->type != VOICE_CALL) {
                     ALOGD("%s:becf: enabling usecase (%s) on (%s)", __func__,
                          use_case_table[usecase->id],
@@ -3047,6 +3201,7 @@ int select_devices(struct audio_device *adev, audio_usecase_t uc_id)
 
     usecase->in_snd_device = in_snd_device;
     usecase->out_snd_device = out_snd_device;
+    dual_spk_track(usecase); //Vmax
 
     audio_extn_utils_update_stream_app_type_cfg_for_usecase(adev,
                                                             usecase);
@@ -3726,6 +3881,7 @@ static int stop_output_stream(struct stream_out *out)
               __func__, out->usecase);
         return -EINVAL;
     }
+    dual_spk_untrack(out); //Vmax
 
     if (audio_extn_ext_hw_plugin_usecase_stop(adev->ext_hw_plugin, uc_info))
         ALOGE("%s: failed to stop ext hw plugin", __func__);
@@ -6436,6 +6592,7 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
                 }
                 bytes_to_write /= 2;
             }
+            dual_spk_process(out, (void *)buffer, frames); //Vmax
 
             ALOGVV("%s: writing buffer (%zu bytes) to pcm device", __func__, bytes);
 
@@ -8926,6 +9083,7 @@ void adev_close_output_stream(struct audio_hw_device *dev __unused,
 
     pthread_cond_destroy(&out->cond);
     pthread_mutex_destroy(&out->lock);
+    dual_spk_line_put(out); //Vmax
 
     pthread_mutex_lock(&adev->lock);
     streams_output_ctxt_t *out_ctxt = out_get_stream(adev, out->handle);
